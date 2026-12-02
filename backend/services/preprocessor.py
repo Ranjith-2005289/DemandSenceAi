@@ -493,6 +493,26 @@ def preprocess(
     else:
         report["steps"].append("[4] No duplicate timestamps found.")
 
+    # ── 4b. Sub-daily transaction data → daily totals ─────────────────────────
+    # Transaction-level data (e.g. one row per sale with a time stamp) summed
+    # per exact timestamp still gives a minute-level series of hundreds of
+    # thousands of points. That is not demand per period, and it makes every
+    # model too slow. When the median gap is under a day, aggregate to daily
+    # totals: the target is summed per day (demand), exogenous columns use the
+    # same rules as above (promo = max, price = mean).
+    if len(df.index) > 1:
+        median_gap = df.index.to_series().diff().dropna().median()
+        if median_gap < pd.Timedelta(days=1):
+            n_sub = len(df)
+            df = df.resample("D").sum(numeric_only=True)
+            if exog_raw is not None:
+                agg = {c: ("max" if classify_exog_column(c) == "promo" else "mean") for c in exog_cols}
+                exog_raw = exog_raw.resample("D").agg(agg)
+            report["steps"].append(
+                f"[4b] Sub-daily data (median gap {median_gap}) aggregated to daily totals "
+                f"({n_sub} → {len(df)} daily rows; target summed per day)."
+            )
+
     # Work as a Series from here for simplicity
     series: pd.Series = df[target_col].copy()
 

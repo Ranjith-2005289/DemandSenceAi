@@ -48,15 +48,15 @@ def test_explicit_skip_dl_flag_still_works(above_dl_threshold_series, fake_fast_
 
 def test_weekly_frequency_uses_weekly_threshold(fake_fast_registry):
     series = pd.Series(
-        np.random.RandomState(0).randn(150) + 100,
-        index=pd.date_range("2020-01-01", periods=150, freq="W"),
+        np.random.RandomState(0).randn(300) + 100,
+        index=pd.date_range("2020-01-01", periods=300, freq="W"),
     )
     results, run_info = run_all_models(
         series, forecast_horizon=4, include_dl=True, models=fake_fast_registry,
     )
     assert run_info["frequency_tier"] == "weekly"
     assert run_info["min_rows_for_dl"] == MIN_ROWS_FOR_DL_BY_TIER["weekly"]
-    assert run_info["dl_skipped"] is False  # 150 > 104-row weekly threshold
+    assert run_info["dl_skipped"] is False  # 300 > 260-row weekly threshold
 
 
 def test_monthly_frequency_below_its_own_threshold(fake_fast_registry):

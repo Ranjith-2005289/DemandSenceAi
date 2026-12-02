@@ -11,8 +11,8 @@ export default function ModelResults({ results }) {
 
   // Sort models by score ascending
   const sortedModels = [...allModels].sort((a, b) => {
-    const scoreA = Number.isFinite(a.score) ? a.score : Infinity;
-    const scoreB = Number.isFinite(b.score) ? b.score : Infinity;
+    const scoreA = Number.isFinite(a.adjusted_score) ? a.adjusted_score : Infinity;
+    const scoreB = Number.isFinite(b.adjusted_score) ? b.adjusted_score : Infinity;
     return scoreA - scoreB;
   });
 
@@ -46,7 +46,7 @@ export default function ModelResults({ results }) {
               {sortedModels.map((model) => {
                 const isBest = model.model_name === bestModelName;
                 const isSuccess = model.status === "success";
-                const score = Number.isFinite(model.score) ? model.score.toFixed(4) : "—";
+                const score = Number.isFinite(model.adjusted_score) ? model.adjusted_score.toFixed(4) : "—";
                 const rmse = Number.isFinite(model.rmse) ? model.rmse.toFixed(2) : "—";
                 const mae = Number.isFinite(model.mae) ? model.mae.toFixed(2) : "—";
                 const mape = Number.isFinite(model.mape) ? (model.mape * 100).toFixed(1) + "%" : "—";

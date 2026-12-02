@@ -28,7 +28,7 @@ const COUNTRY_OPTIONS = [
   { code: "NZ", label: "New Zealand" },
 ];
 
-export default function UploadSection({ onUploadStart, onForecastStart, onForecastComplete, onStatus, sessionId }) {
+export default function UploadSection({ onUploadStart, onForecastStart, onForecastComplete, onStatus, onJobProgress, sessionId }) {
   const [file, setFile] = useState(null);
   const [uploadData, setUploadData] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -152,7 +152,8 @@ export default function UploadSection({ onUploadStart, onForecastStart, onForeca
         null,
         null,
         countryActual,
-        sessionId || null
+        sessionId || null,
+        (job) => onJobProgress?.(job)
       );
 
       onForecastComplete?.(result);

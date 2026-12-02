@@ -157,100 +157,125 @@ def train_and_forecast(series: pd.Series, forecast_horizon: int) -> dict:
 
 # ── Simple Exponential Smoothing ──────────────────────────────────────────────
 
+def _exp_variant_name(trend: bool, seasonal: bool) -> str:
+    return f"{'Holt' if trend else ''}{'Seasonal' if seasonal else ''}ExponentialSmoothing"
+
+
+def _fit_exp(train: pd.Series, trend: bool, seasonal: bool, m: int):
+    if not trend and not seasonal:
+        return SimpleExpSmoothing(train, initialization_method="estimated").fit(optimized=True)
+    return ExponentialSmoothing(
+        train,
+        trend="add" if trend else None,
+        damped_trend=trend,
+        seasonal="add" if seasonal else None,
+        seasonal_periods=m if seasonal else None,
+        initialization_method="estimated",
+    ).fit(optimized=True)
+
+
 def train_and_forecast_exp(series: pd.Series, forecast_horizon: int) -> dict:
     """
-    Exponential Smoothing — optimised alpha, with Holt trend if data is trending.
+    Exponential Smoothing with automatic selection among:
+      SES, Holt (damped trend), Seasonal ES, Holt-Winters-style (trend + seasonal).
+    Seasonal variants are only considered when the series has at least two full
+    seasonal cycles; folds shorter than two cycles are skipped for seasonal variants.
     """
     series = series.dropna().astype(float)
     if len(series) < 5:
         raise ValueError(f"Exponential Smoothing needs ≥ 5 observations, got {len(series)}.")
 
+    m = _infer_period(series)
+    use_seasonal = m > 1 and len(series) >= 2 * m
+    variants = [(False, False), (True, False)]
+    if use_seasonal:
+        variants += [(False, True), (True, True)]
+
+    floor = 0.0 if series.min() >= 0 else None
     tscv = TimeSeriesSplit(n_splits=get_cv_splits(len(series)))
-    cv_metrics = []
-    train_times = []
-    pred_times = []
+    splits = list(tscv.split(series))
 
-    best_rmse, best_fc_full = np.inf, None
-    best_name = "ExponentialSmoothing"
-    best_use_trend = False
-
-    for use_trend in [True, False]:
+    best_rmse, best_variant = np.inf, None
+    seasonal_cv_ok = False
+    for trend, seasonal in variants:
         fold_rmses = []
-        for train_idx, test_idx in tscv.split(series):
+        for train_idx, test_idx in splits:
+            if seasonal and len(train_idx) < 2 * m:
+                continue
             train, test = series.iloc[train_idx], series.iloc[test_idx]
             try:
-                if use_trend:
-                    model = ExponentialSmoothing(
-                        train, trend="add", damped_trend=True,
-                        initialization_method="estimated"
-                    ).fit(optimized=True)
-                else:
-                    model = SimpleExpSmoothing(train, initialization_method="estimated").fit(optimized=True)
-
-                pred  = model.forecast(len(test))
-                floor = 0.0 if series.min() >= 0 else None
+                model = _fit_exp(train, trend, seasonal, m)
+                pred = np.asarray(model.forecast(len(test)), dtype=float)
                 if floor is not None:
                     pred = np.clip(pred, floor, None)
                 fold_rmses.append(sqrt(mean_squared_error(test.values[:len(pred)], pred[:len(test)])))
             except Exception:
                 continue
         if fold_rmses:
-            avg_rmse = np.mean(fold_rmses)
+            seasonal_cv_ok = seasonal_cv_ok or seasonal
+            avg_rmse = float(np.mean(fold_rmses))
             if avg_rmse < best_rmse:
-                best_rmse    = avg_rmse
-                best_name    = "HoltExponentialSmoothing" if use_trend else "ExponentialSmoothing"
-                best_use_trend = use_trend
+                best_rmse, best_variant = avg_rmse, (trend, seasonal)
 
-    for train_idx, test_idx in tscv.split(series):
+    # When CV folds are too short to hold two seasonal cycles (e.g. 2 folds on
+    # ~150 weekly points), seasonal variants are never validated by CV. Decide
+    # seasonal-vs-not on a single holdout of the last h points instead. AICc is
+    # not used: its parameter penalty for seasonal initial states rejects
+    # seasonal models that hold out much better (measured on weekly data).
+    if use_seasonal and not seasonal_cv_ok and best_variant is not None:
+        bt = best_variant[0]
+        h = int(max(1, min(forecast_horizon, len(series) // 5)))
+        fit_part, val_part = series.iloc[:-h], series.iloc[-h:]
+        holdout = {}
+        for cand in [(bt, False), (bt, True)]:
+            if cand[1] and len(fit_part) < 2 * m:
+                continue
+            try:
+                pred = np.asarray(_fit_exp(fit_part, cand[0], cand[1], m).forecast(h), dtype=float)
+                if floor is not None:
+                    pred = np.clip(pred, floor, None)
+                holdout[cand] = sqrt(mean_squared_error(val_part.values, pred))
+            except Exception:
+                continue
+        if holdout:
+            best_variant = min(holdout, key=holdout.get)
+
+    if best_variant is None:
+        raise RuntimeError("All Exponential Smoothing variants failed.")
+    best_trend, best_seasonal = best_variant
+    best_name = _exp_variant_name(best_trend, best_seasonal)
+
+    cv_metrics, train_times, pred_times = [], [], []
+    for train_idx, test_idx in splits:
+        if best_seasonal and len(train_idx) < 2 * m:
+            continue
         train, test = series.iloc[train_idx], series.iloc[test_idx]
         try:
             t0 = time.perf_counter()
-            if best_use_trend:
-                model = ExponentialSmoothing(
-                    train, trend="add", damped_trend=True,
-                    initialization_method="estimated"
-                ).fit(optimized=True)
-            else:
-                model = SimpleExpSmoothing(train, initialization_method="estimated").fit(optimized=True)
+            model = _fit_exp(train, best_trend, best_seasonal, m)
             train_times.append(time.perf_counter() - t0)
 
             t1 = time.perf_counter()
-            pred  = model.forecast(len(test))
+            pred = np.asarray(model.forecast(len(test)), dtype=float)
             pred_times.append(time.perf_counter() - t1)
-            
-            floor = 0.0 if series.min() >= 0 else None
             if floor is not None:
                 pred = np.clip(pred, floor, None)
-            
-            metrics = calculate_metrics(test.values[:len(pred)], pred[:len(test)])
-            cv_metrics.append(metrics)
-            best_fc_full = model
+            cv_metrics.append(calculate_metrics(test.values[:len(pred)], pred[:len(test)]))
         except Exception:
             continue
 
     if cv_metrics:
-        avg_metrics = {k: sum(m[k] for m in cv_metrics)/len(cv_metrics) for k in cv_metrics[0].keys()}
-        avg_train_time = sum(train_times)/len(train_times)
-        avg_pred_time = sum(pred_times)/len(pred_times)
+        avg_metrics = {k: sum(c[k] for c in cv_metrics) / len(cv_metrics) for k in cv_metrics[0].keys()}
+        avg_train_time = sum(train_times) / len(train_times)
+        avg_pred_time = sum(pred_times) / len(pred_times)
     else:
         avg_metrics = {"rmse": best_rmse, "mae": 0.0, "mape": 0.0, "r2": 0.0}
         avg_train_time = 0.0
         avg_pred_time = 0.0
 
-    if best_fc_full is None:
-        raise RuntimeError("All Exponential Smoothing variants failed.")
-
     # Refit winner on full series
-    if best_name == "HoltExponentialSmoothing":
-        final = ExponentialSmoothing(
-            series, trend="add", damped_trend=True,
-            initialization_method="estimated"
-        ).fit(optimized=True)
-    else:
-        final = SimpleExpSmoothing(series, initialization_method="estimated").fit(optimized=True)
-
-    fc    = final.forecast(forecast_horizon)
-    floor = 0.0 if series.min() >= 0 else None
+    final = _fit_exp(series, best_trend, best_seasonal, m)
+    fc = np.asarray(final.forecast(forecast_horizon), dtype=float)
     if floor is not None:
         fc = np.clip(fc, floor, None)
 
@@ -261,4 +286,5 @@ def train_and_forecast_exp(series: pd.Series, forecast_horizon: int) -> dict:
         "pred_time_sec": round(avg_pred_time, 4),
         "forecast":   [round(float(v), 4) for v in fc],
         "alpha":      round(float(final.params.get("smoothing_level", 0)), 4),
+        "seasonal_period": m if best_seasonal else None,
     }

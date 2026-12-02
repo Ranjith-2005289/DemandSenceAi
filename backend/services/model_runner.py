@@ -107,8 +107,12 @@ MIN_ROWS_FOR_DL_BY_TIER = {
     "minutely":  2000,  # need many days of minute data to see daily+weekly repeats
     "hourly":    1000,  # ~42 days — enough to see several weekly repeats
     "daily":     500,   # anchor — validated against a real dataset
-    "weekly":    104,   # ~2 years — enough to see 2 yearly cycles
-    "monthly":   36,    # ~3 years — thin, but a realistic ceiling for monthly retail data
+    # Raised from 104 after a length sweep (holdout RMSE, 3 seeds): HoltWinters
+    # beat the best DL model at every tested weekly length up to 400 rows.
+    "weekly":    260,   # ~5 years of weekly data
+    # Raised from 36: DL lost to HoltWinters and to seasonal-naive at every
+    # tested monthly length (48–240 rows) in the sweep.
+    "monthly":   120,   # ~10 years of monthly data
     "quarterly": 20,    # ~5 years — DL is essentially never viable here; that's the honest answer
     "unknown":   500,   # fall back to the conservative daily anchor
 }
@@ -239,12 +243,27 @@ def _run_single_model(
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
+# Intermittent-demand models are only meaningful when demand is actually
+# intermittent. Croston/SBA on dense data measured ~30 RMSE vs ~2 for the
+# noise floor (benchmark), so they are skipped unless ADI is high enough.
+INTERMITTENT_MODELS = {"CrostonSBA"}
+# Syntetos-Boylan cut-off on average demand interval (ADI).
+INTERMITTENT_ADI_THRESHOLD = 1.32
+
+
+def _average_demand_interval(series: pd.Series) -> float:
+    """ADI = total periods / number of periods with non-zero demand."""
+    nonzero = int((series.fillna(0) != 0).sum())
+    return float(len(series) / nonzero) if nonzero else float("inf")
+
+
 def run_all_models(
     series: pd.Series,
     forecast_horizon: int,
     include_dl: bool = True,
     categories: list[str] | None = None,
     models: dict | None = None,
+    progress=None,
 ) -> tuple[list[dict], dict]:
     """
     Run all registered models IN PARALLEL.
@@ -301,7 +320,20 @@ def run_all_models(
         "frequency_tier": frequency_tier,
     }
 
+    adi = _average_demand_interval(series)
+    intermittent = adi >= INTERMITTENT_ADI_THRESHOLD
+    run_info["adi"] = round(adi, 3) if np.isfinite(adi) else None
+    run_info["intermittent"] = intermittent
+
     registry = models or MODEL_REGISTRY
+
+    # Skip intermittent-demand models on dense series (ADI below threshold).
+    if not intermittent:
+        skipped = [k for k in registry if k in INTERMITTENT_MODELS]
+        if skipped:
+            logger.info(f"[INTERMITTENT GATE] ADI={adi:.2f} < {INTERMITTENT_ADI_THRESHOLD}; "
+                        f"skipping {skipped} (demand is not intermittent).")
+            registry = {k: v for k, v in registry.items() if k not in INTERMITTENT_MODELS}
 
     # Filter by category
     if not include_dl:
@@ -330,6 +362,8 @@ def run_all_models(
     # global_timeout regardless of what those threads are still doing.
     executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
     try:
+        if progress is not None:
+            progress.start(list(registry.keys()))
         for name, (fn, timeout, _category) in registry.items():
             future = executor.submit(_run_single_model, name, fn, timeout, series, forecast_horizon)
             futures_map[future] = name
@@ -338,8 +372,28 @@ def run_all_models(
         # Use the maximum timeout across all submitted models
         global_timeout = max(timeout_map.values()) + 30
 
-        from concurrent.futures import wait
-        done, not_done = wait(futures_map.keys(), timeout=global_timeout)
+        from concurrent.futures import wait, FIRST_COMPLETED
+        import time as _time
+
+        # Collect models as they finish (not all at once) so the caller can
+        # report real per-model progress. Same overall deadline as before.
+        deadline = _time.monotonic() + global_timeout
+        done: set = set()
+        pending = set(futures_map.keys())
+        while pending:
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                break
+            finished, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+            for future in finished:
+                done.add(future)
+                if progress is not None:
+                    if future.exception() is not None:
+                        progress.model_done(futures_map[future], "failed")
+                    else:
+                        ok = future.result().get("status") == "success"
+                        progress.model_done(futures_map[future], "success" if ok else "failed")
+        not_done = pending
 
         for future in done:
             name    = futures_map[future]
@@ -360,6 +414,8 @@ def run_all_models(
         for future in not_done:
             name    = futures_map[future]
             timeout = timeout_map[future]
+            if progress is not None:
+                progress.model_done(name, "timeout")
             logger.error(f"[{name}] Timed out after {global_timeout}s — abandoning it "
                          f"(it may keep running in the background; its result is discarded)")
             results.append({

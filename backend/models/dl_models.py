@@ -15,6 +15,7 @@ import pandas as pd
 from sklearn.preprocessing import MinMaxScaler
 import time
 from services.metrics import calculate_metrics
+from models.holtwinters_model import _infer_period
 
 warnings.filterwarnings("ignore")
 
@@ -128,61 +129,82 @@ if BACKEND == "torch":
 
 
     def _common_pipeline(series: pd.Series, model_cls, model_kwargs: dict, model_name: str, forecast_horizon: int) -> dict:
-        """Shared train-eval-forecast pipeline for all PyTorch models."""
-        series = series.dropna().astype(float)
-        seq_len = min(SEQ_LEN, len(series) // 3)
-        if len(series) < seq_len + 5:
-            raise ValueError(f"{model_name} needs ≥ {seq_len+5} observations, got {len(series)}.")
+        """
+        Shared train-eval-forecast pipeline for all PyTorch models.
 
-        # Fit the scaler on the chronological train portion only — fitting on
-        # the full series would leak test-range statistics into training.
-        split_idx = int(len(series) * 0.8)
+        Design (fixes measured on benchmark, see scratchpad notes):
+          * Train on FIRST DIFFERENCES of the series, not raw levels. Neural nets
+            with MinMax scaling cannot extrapolate a trend beyond the training
+            range; differencing makes the target stationary.
+          * Look-back covers at least one full seasonal cycle (weekly=52,
+            monthly=12), capped by series length.
+          * Reported metrics are MULTI-STEP walk-forward errors on the held-out
+            tail, in level space, so they are comparable with the statistical
+            models' multi-step CV scores. Previously they were one-step-ahead.
+        """
+        series = series.dropna().astype(float)
+        n = len(series)
+        season = _infer_period(series)
+        seq_len = min(max(SEQ_LEN, season), n // 3)
+        if n < seq_len + 8:
+            raise ValueError(f"{model_name} needs ≥ {seq_len+8} observations, got {n}.")
+
+        levels = series.values
+        diffs  = np.diff(levels).reshape(-1, 1)          # d_k = y_{k+1} - y_k
+        floor  = 0.0 if series.min() >= 0 else None
+
+        # Scaler fit on the chronological train portion of the diffs only.
+        split_level = int(n * 0.8)                         # first held-out level index
         scaler = MinMaxScaler(feature_range=(0, 1))
-        scaler.fit(series.values[:split_idx].reshape(-1, 1))
-        scaled = scaler.transform(series.values.reshape(-1, 1))
+        scaler.fit(diffs[: max(1, split_level - 1)])
+        scaled = scaler.transform(diffs)
 
         X, y = _make_sequences(scaled, seq_len)
-
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        tr_loader, te_loader, X_te, y_te = _get_loaders(X, y)
+        tr_loader, te_loader, _, _ = _get_loaders(X, y)
 
         model = model_cls(input_size=1, hidden=HIDDEN, n_layers=N_LAYERS,
-                          dropout=DROPOUT, **model_kwargs)
+                          dropout=DROPOUT, seq_len=seq_len, **model_kwargs)
         t0 = time.perf_counter()
         model = _train_model(model, tr_loader, te_loader, device)
         train_time = time.perf_counter() - t0
 
-        # Eval on test
-        model.eval()
+        # Multi-step walk-forward evaluation over the held-out tail, in level space.
+        # Origins are non-overlapping blocks of length h; each forecast uses only
+        # actual history before its origin (no refit, no leakage of test values).
+        h = int(max(1, min(forecast_horizon, (n - split_level) if n > split_level else 1)))
+        origins = list(range(max(split_level, seq_len + 2), n - h + 1, h)) or [max(seq_len + 2, n - h)]
+        actual_all, pred_all = [], []
         t1 = time.perf_counter()
-        with torch.no_grad():
-            inp   = torch.from_numpy(X_te).float().to(device)
-            pred  = model(inp).squeeze(-1).cpu().numpy()
+        for o in origins:
+            # diffs known before origin o: d_0 .. d_{o-2}; last seq ends at d_{o-2}
+            last_seq = scaled[o - 1 - seq_len: o - 1]
+            d_pred = _recursive_forecast_dl(model, scaler, last_seq, h, device)
+            lvl = levels[o - 1] + np.cumsum(d_pred)
+            if floor is not None:
+                lvl = np.clip(lvl, floor, None)
+            actual_all.append(levels[o: o + h])
+            pred_all.append(lvl[: len(levels[o: o + h])])
         pred_time = time.perf_counter() - t1
-        
-        pred_inv = scaler.inverse_transform(pred.reshape(-1, 1)).ravel()
-        y_inv    = scaler.inverse_transform(y_te.reshape(-1, 1)).ravel()
-        floor    = 0.0 if series.min() >= 0 else None
-        if floor is not None:
-            pred_inv = np.clip(pred_inv, floor, None)
-            
-        metrics = calculate_metrics(y_inv, pred_inv)
+        metrics = calculate_metrics(np.concatenate(actual_all), np.concatenate(pred_all))
 
-        # Forecast
+        # Final forecast from the end of the full series.
         last_seq = scaled[-seq_len:]
-        fc_scaled = _recursive_forecast_dl(model, scaler, last_seq, forecast_horizon, device)
+        d_fc = _recursive_forecast_dl(model, scaler, last_seq, forecast_horizon, device)
+        fc = levels[-1] + np.cumsum(d_fc)
         if floor is not None:
-            fc_scaled = np.clip(fc_scaled, floor, None)
+            fc = np.clip(fc, floor, None)
 
         return {
             "model_name": model_name,
             **metrics,
             "train_time_sec": round(train_time, 4),
             "pred_time_sec": round(pred_time, 4),
-            "forecast":   [round(float(v), 4) for v in fc_scaled],
+            "forecast":   [round(float(v), 4) for v in fc],
             "seq_len":    seq_len,
             "epochs_run": MAX_EPOCHS,
             "backend":    "PyTorch",
+            "target":     "first_difference",
         }
 
 

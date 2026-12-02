@@ -1,4 +1,5 @@
 from fastapi import APIRouter, HTTPException
+import threading
 from pathlib import Path
 import pandas as pd
 from pydantic import BaseModel
@@ -10,6 +11,8 @@ from services.best_model import select_best
 from services.model_runner import run_all_models, MODEL_REGISTRY
 from services.product_analytics import compute_group_summary
 from services import session_store
+from services import job_store
+from services.job_store import JobProgress
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +71,7 @@ def _forecast_single_target(
     feature_cols: list[str] | None,
     group_col: str | None,
     group_value: str | None,
+    job_id: str | None = None,
 ) -> dict:
     """
     Runs the full preprocess -> all-models -> best-model pipeline for ONE
@@ -77,6 +81,7 @@ def _forecast_single_target(
     so one target's failure doesn't take down the others (see run_forecast).
     """
     # ── Preprocess ─────────────────────────────────────────────────────────
+    job_store.set_stage(job_id, "preprocessing", "running")
     try:
         logger.info(f"[FORECAST] Preprocessing with date_col={date_col}, target_col={target_col}")
         ts, preprocess_report = preprocess(
@@ -101,6 +106,7 @@ def _forecast_single_target(
         logger.error(f"[FORECAST] Failed to save processed data: {e}")
         # Don't fail the forecast if saving fails, just warn
 
+    job_store.set_stage(job_id, "preprocessing", "done")
     if not isinstance(ts.index, pd.DatetimeIndex):
         raise HTTPException(
             status_code=400,
@@ -137,12 +143,15 @@ def _forecast_single_target(
             )
         logger.info(f"[FORECAST] Using exogenous features {list(exog_df.columns)} for XGBoost/RandomForest/SARIMAX")
 
+    job_store.set_stage(job_id, "training", "running")
     try:
         logger.info(f"[FORECAST] Running models with series length={len(series)}, horizon={forecast_horizon}, skip_dl={skip_dl}, country={country}")
         all_models, model_run_info = run_all_models(
             series, forecast_horizon=forecast_horizon,
             include_dl=not skip_dl, models=models_override,
+            progress=JobProgress(job_id),
         )
+        job_store.set_stage(job_id, "training", "done")
         logger.info(f"[FORECAST] Models completed: {len(all_models)} models, results={[m.get('model_name') for m in all_models]}")
         if model_run_info.get("dl_skipped"):
             logger.info(f"[FORECAST] {model_run_info['dl_skip_reason']}")
@@ -151,6 +160,7 @@ def _forecast_single_target(
         raise HTTPException(status_code=500, detail=f"Model execution failed: {e}")
 
     # ── Select best model ───────────────────────────────────────────────────
+    job_store.set_stage(job_id, "selection", "running")
     try:
         logger.info(f"[FORECAST] Selecting best model from {len(all_models)} results")
         best_result = select_best(all_models, series=series)
@@ -158,6 +168,8 @@ def _forecast_single_target(
     except Exception as e:
         logger.error(f"[FORECAST] Best model selection failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Best model selection failed: {e}")
+
+    job_store.set_stage(job_id, "selection", "done")
 
     # ── Generate future dates ───────────────────────────────────────────────
     last_date = ts.index[-1]
@@ -201,6 +213,11 @@ def _forecast_single_target(
 
 @router.post("")
 def run_forecast(request: ForecastRequest) -> dict:
+    """Synchronous forecast (kept for existing callers). Use /forecast/start for progress."""
+    return _run_forecast_impl(request)
+
+
+def _run_forecast_impl(request: ForecastRequest, job_id: str | None = None) -> dict:
     """
     Load a CSV file, preprocess it, run all models in parallel, and return
     forecasts — for one target column (request.target_col), or independently
@@ -288,6 +305,7 @@ def run_forecast(request: ForecastRequest) -> dict:
             df, request.filename, request.date_col, request.target_col,
             request.forecast_horizon, request.skip_dl, request.country,
             request.feature_cols, request.group_col, request.group_value,
+            job_id=job_id,
         )
         _latest_forecast_by_session[key] = payload
         try:
@@ -311,6 +329,7 @@ def run_forecast(request: ForecastRequest) -> dict:
                 df, name_hint, request.date_col, target_col,
                 request.forecast_horizon, request.skip_dl, request.country,
                 request.feature_cols, request.group_col, request.group_value,
+                job_id=job_id,
             )
         except HTTPException as e:
             targets[target_col] = {"status": "error", "error": e.detail}
@@ -322,6 +341,34 @@ def run_forecast(request: ForecastRequest) -> dict:
     except Exception as e:
         logger.warning(f"[FORECAST] Failed to persist session {key!r} to disk: {e}")
     return multi_payload
+
+
+def _background_forecast(request: ForecastRequest, job_id: str) -> None:
+    try:
+        payload = _run_forecast_impl(request, job_id)
+        job_store.succeed(job_id, payload)
+    except HTTPException as e:
+        job_store.fail(job_id, str(e.detail))
+    except Exception as e:
+        logger.error(f"[FORECAST] Background job {job_id} failed: {e}", exc_info=True)
+        job_store.fail(job_id, f"Unexpected error: {e}")
+
+
+@router.post("/start")
+def start_forecast(request: ForecastRequest) -> dict:
+    """Start a forecast in the background and return a job id to poll."""
+    job_id = job_store.create_job()
+    threading.Thread(target=_background_forecast, args=(request, job_id), daemon=True).start()
+    return {"job_id": job_id}
+
+
+@router.get("/status/{job_id}")
+def forecast_status(job_id: str) -> dict:
+    """Live progress for a job: stage states, per-model states, and the result when done."""
+    job = job_store.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown job id.")
+    return job
 
 
 @router.get("/latest")

@@ -28,39 +28,41 @@ export const runForecast = async (
   group_col = null,
   group_value = null,
   country = null,
-  session_id = null
+  session_id = null,
+  onProgress = null
 ) => {
-  console.log("\n🔗 API Layer: runForecast called");
-  console.log("  Parameters:", { filename, date_col, target_col, forecast_horizon, group_col, group_value, country, session_id });
+  const payload = {
+    filename,
+    date_col,
+    target_col,
+    forecast_horizon,
+    ...(group_col ? { group_col, group_value } : {}),
+    ...(country ? { country } : {}),
+    ...(session_id ? { session_id } : {}),
+  };
 
-  try {
-    const payload = {
-      filename,
-      date_col,
-      target_col,
-      forecast_horizon,
-      ...(group_col ? { group_col, group_value } : {}),
-      ...(country ? { country } : {}),
-      ...(session_id ? { session_id } : {}),
-    };
-    console.log("  📤 Preparing POST request to /forecast");
-    console.log("  📋 Payload:", JSON.stringify(payload, null, 2));
-    
-    const { data } = await api.post("/forecast", payload);
-    
-    console.log("  ✅ API response received successfully");
-    console.log("  📊 Response status:", data?.status);
-    console.log("  📊 Response data:", data);
-    return data;
-  } catch (error) {
-    console.error("  ❌ Forecast API error");
-    console.error("  Error type:", error?.constructor?.name);
-    console.error("  Error message:", error?.message);
-    console.error("  Response status:", error?.response?.status);
-    console.error("  Response statusText:", error?.response?.statusText);
-    console.error("  Response data:", error?.response?.data);
-    console.error("  Full error:", error);
-    throw error;
+  // Start the forecast as a background job, then poll its real progress
+  // (stage states and per-model completion) until it succeeds or fails.
+  const { data: started } = await api.post("/forecast/start", payload);
+  const jobId = started.job_id;
+
+  const POLL_MS = 1000;
+  const MAX_WAIT_MS = 30 * 60 * 1000;
+  const t0 = Date.now();
+
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    const { data: job } = await api.get(`/forecast/status/${jobId}`);
+    onProgress?.(job);
+
+    if (job.state === "success") return job.result;
+    if (job.state === "error") {
+      const message = job.error || "Forecast failed.";
+      throw Object.assign(new Error(message), { response: { data: { detail: message } } });
+    }
+    if (Date.now() - t0 > MAX_WAIT_MS) {
+      throw new Error("Forecast is taking too long. Please try again with a smaller dataset or horizon.");
+    }
   }
 };
 

@@ -15,6 +15,7 @@ export default function App() {
   const [sessionId] = useState(() => crypto.randomUUID());
   const [uploadResult, setUploadResult] = useState(null);
   const [forecastResult, setForecastResult] = useState(null);
+  const [jobStatus, setJobStatus] = useState(null);
   const [aggregateForecastResult, setAggregateForecastResult] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
   const [currentStep, setCurrentStep] = useState("upload");
@@ -25,6 +26,7 @@ export default function App() {
   };
 
   const handleForecastStart = () => {
+    setJobStatus(null);
     setCurrentStep("forecasting");
     setIsLoading(true);
   };
@@ -42,6 +44,7 @@ export default function App() {
 
   const handleReset = () => {
     setUploadResult(null);
+    setJobStatus(null);
     setForecastResult(null);
     setAggregateForecastResult(null);
     setIsLoading(false);
@@ -104,6 +107,7 @@ export default function App() {
                     onUploadStart={handleUploadStart}
                     onForecastStart={handleForecastStart}
                     onForecastComplete={handleForecastComplete}
+                    onJobProgress={setJobStatus}
                     sessionId={sessionId}
                   />
                 </div>
@@ -222,7 +226,7 @@ export default function App() {
                   </div>
                 </CardContent>
               </Card>
-              <StatusTracker results={forecastResult} />
+              <StatusTracker job={jobStatus} results={forecastResult} />
             </div>
           )}
 

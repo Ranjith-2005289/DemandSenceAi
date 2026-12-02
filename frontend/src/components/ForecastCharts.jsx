@@ -71,6 +71,9 @@ export default function ForecastCharts({ results }) {
     
     // Prophet (legacy)
     "Prophet": "#14b8a6",       // Teal
+
+    // Intermittent demand
+    "CrostonSBA": "#84cc16",    // Lime
   };
   
   // Generate dynamic colors if a model isn't in our palette
